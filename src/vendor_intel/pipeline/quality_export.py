@@ -249,7 +249,13 @@ def score_export_row(
     if not is_vip:
         gate = reject_reason(name, domain, text=text)
         if gate in ("non_product_site", "site_kind_directory", "site_kind_aggregator"):
-            if (facade_participant and verdict.get("is_relevant")) or trust_llm:
+            _sec = str(verdict.get("value_chain_section") or "").strip().lower()
+            _inscope = bool(_sec) and _sec not in ("other", "unknown", "n/a", "none", "uncategorized")
+            # Operators/service providers sell capacity/software, not a "product" — don't let the
+            # non-product heuristic drop one the LLM judged relevant AND slotted into a real section.
+            if (facade_participant and verdict.get("is_relevant")) or trust_llm or (
+                verdict.get("is_relevant") and _inscope
+            ):
                 gate = None
         if gate:
             return 0.0, gate
@@ -271,7 +277,7 @@ def score_export_row(
         return 0.0, "not_relevant"
 
     if not is_vip and role_early == "Other" and conf < 0.68:
-        if not (mscore >= 1 or verdict.get("landscape_strengthened")):
+        if not (mscore >= 1 or verdict.get("landscape_strengthened") or verdict.get("llm_inmarket_trusted")):
             return 0.0, "weak_other_role"
 
     nv_reason = non_vendor_reject_reason(
@@ -290,6 +296,7 @@ def score_export_row(
             if not (
                 mscore >= 1
                 or verdict.get("landscape_strengthened")
+                or verdict.get("llm_inmarket_trusted")
                 or (
                     conf >= 0.55
                     and usable
@@ -424,17 +431,34 @@ def filter_for_export(
     seen_dom: set[str] = set()
     seen_name: set[str] = set()
 
+    # Clear majors: companies the LLM listed in its dominant-players pass. These must never be
+    # silently dropped by an over-strict relevance call (e.g. a major operator judged "not a
+    # systems company"). Matched by NAME so a seed/crawl domain mismatch doesn't lose them.
+    import re as _re
+
+    def _mk(s: str) -> str:
+        return _re.sub(r"[^a-z0-9]", "", str(s or "").lower())
+
+    _major_keys = {_mk(n) for n in ((scope or {}).get("major_player_names") or []) if _mk(n)}
+
+    def _is_major(nm: str) -> bool:
+        k = _mk(nm)
+        if not k or not _major_keys:
+            return False
+        return any(k == m or (len(k) >= 5 and k in m) or (len(m) >= 5 and m in k) for m in _major_keys)
+
     for v in classified:
         dom = _export_domain(v)
         name = str(v.get("company") or "")
         smart = enriched.get(name) or enriched.get(dom) or {}
-        is_seed = dom in seed_domains or bool(v.get("is_seed"))
-        is_vip = _is_vip_participant(name, dom, is_seed=is_seed, scope=scope)
-        if is_vip and not v.get("is_relevant") and _looks_like_industrial_company(name, dom):
+        is_major = _is_major(name)
+        is_seed = dom in seed_domains or bool(v.get("is_seed")) or is_major
+        is_vip = _is_vip_participant(name, dom, is_seed=is_seed, scope=scope) or is_major
+        if is_vip and not v.get("is_relevant") and (is_major or _looks_like_industrial_company(name, dom)):
             v = {
                 **v,
                 "is_relevant": True,
-                "confidence": max(float(v.get("confidence") or 0), 0.62),
+                "confidence": max(float(v.get("confidence") or 0), 0.70 if is_major else 0.62),
             }
         disc_fn = str(v.get("company_function") or v.get("discovered_via_function") or "")
         v = {

@@ -60,6 +60,21 @@ html, body, [class*="css"] {
     margin-right: 0.35rem;
     margin-bottom: 0.35rem;
 }
+.section-head {
+    font-size: 1.15rem;
+    font-weight: 700;
+    color: #0f172a;
+    background: linear-gradient(90deg, #f0fdfa 0%, #ffffff 100%);
+    border-left: 4px solid #0d9488;
+    border-radius: 0 8px 8px 0;
+    padding: 0.55rem 0.9rem;
+    margin: 1.4rem 0 0.5rem 0;
+}
+.section-head .count {
+    color: #0d9488;
+    font-weight: 600;
+    font-size: 0.95rem;
+}
 .status-ok { color: #059669; font-weight: 600; }
 .status-warn { color: #d97706; font-weight: 600; }
 .status-fail { color: #dc2626; font-weight: 600; }
@@ -101,6 +116,70 @@ div[data-testid="stSidebar"] {
 .stButton > button[kind="primary"]:hover {
     background: linear-gradient(135deg, #14b8a6, #0d9488);
     border: none;
+}
+.format-hint {
+    display: block;
+    margin: -0.35rem 0 0.85rem 0;
+    padding: 0.45rem 0.75rem;
+    background: #f0fdfa;
+    border: 1px dashed #99f6e4;
+    border-radius: 8px;
+    color: #0f766e;
+    font-size: 0.82rem;
+    line-height: 1.4;
+}
+.format-hint strong {
+    color: #0f766e;
+}
+.notice-banner {
+    background: #fffbeb;
+    border: 1px solid #fcd34d;
+    border-left: 4px solid #f59e0b;
+    border-radius: 10px;
+    padding: 0.85rem 1.1rem;
+    margin: 0 0 1.25rem 0;
+    color: #78350f;
+    font-size: 0.95rem;
+    line-height: 1.45;
+}
+.notice-banner strong {
+    color: #92400e;
+}
+.status-steps {
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    padding: 1rem 1.25rem;
+    margin: 0.75rem 0 1rem 0;
+}
+.status-step {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.65rem;
+    padding: 0.4rem 0;
+    font-size: 0.98rem;
+    color: #64748b;
+}
+.status-step.active {
+    color: #0f172a;
+    font-weight: 600;
+}
+.status-step.done {
+    color: #0f766e;
+}
+.status-step .icon {
+    width: 1.4rem;
+    text-align: center;
+    flex-shrink: 0;
+}
+.status-current {
+    margin-top: 0.65rem;
+    padding: 0.65rem 0.85rem;
+    background: #f0fdfa;
+    border: 1px solid #99f6e4;
+    border-radius: 8px;
+    color: #0f766e;
+    font-weight: 600;
 }
 </style>
 """

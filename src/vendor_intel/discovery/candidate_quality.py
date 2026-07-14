@@ -466,6 +466,23 @@ def is_junk_media_domain(domain: str) -> bool:
     return False
 
 
+def _domain_is_name_acronym(name: str, domain: str) -> bool:
+    """True when the domain brand is the company's initials — a legitimate acronym domain like
+    'Becton Dickinson' -> bd.com or 'GN Hearing' -> gn.com. Used to stop the name/domain-mismatch
+    and non-product-site heuristics from vetoing a real company that simply uses a short acronym
+    host (these majors were being dropped in phase 2 as 'junk')."""
+    brand = (domain or "").strip().lower().split("/")[0].split(".")[0].replace("-", "")
+    if not brand or len(brand) > 5:
+        return False
+    tokens = re.findall(r"[a-z0-9]+", normalize_name(name).lower())
+    if len(tokens) < 2:
+        return False
+    _stop = {"and", "the", "of", "co", "inc", "ltd", "corp", "llc", "group", "company", "de", "la"}
+    initials_all = "".join(t[0] for t in tokens if t)
+    initials_core = "".join(t[0] for t in tokens if t and t not in _stop)
+    return brand in (initials_all, initials_core)
+
+
 def is_junk_candidate_name(name: str, domain: str = "") -> bool:
     """CHANGED: phase2 quality fix — generic words, months, platforms, media names."""
     from vendor_intel.discovery.entity_extract import (
@@ -487,9 +504,12 @@ def is_junk_candidate_name(name: str, domain: str = "") -> bool:
         return True
     if is_generic_category_name(name):
         return True
-    if domain and is_non_product_site(domain, name=name):
+    # A short ACRONYM host (Becton Dickinson -> bd.com) is legitimate — don't let the
+    # name/domain-mismatch and non-product-site heuristics veto a real company on it.
+    acronym_ok = bool(domain) and _domain_is_name_acronym(name, domain)
+    if domain and not acronym_ok and is_non_product_site(domain, name=name):
         return True
-    if domain and name_domain_mismatch(name, domain):
+    if domain and not acronym_ok and name_domain_mismatch(name, domain):
         return True
     if low in global_blocked_name_exact():
         return True

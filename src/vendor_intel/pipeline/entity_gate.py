@@ -92,6 +92,43 @@ _BAD_NAME = re.compile(
     re.I,
 )
 
+# --- Non-commercial entity filter (government agencies, space agencies, militaries,
+# universities, research labs). These "operate" satellites but are NOT market vendors, so
+# they waste crawl budget. Dropped PRE-crawl. A commercial-satcom override protects real
+# government-owned OPERATORS (e.g. NIGCOMSAT on .gov.ng).
+_AGENCY_NAME = re.compile(
+    r"\b(?:space agency|aerospace cent(?:er|re)|national aeronautics|administration|"
+    r"universit(?:y|ies)|ministry|department of|air force|armed forces|army|navy|military|"
+    r"armament|bundeswehr|gendarmerie|reconnaissance|state research|"
+    r"design bureau|design office|research cent(?:er|re)|research institute|"
+    r"research laborator|laborator(?:y|ies))\b",
+    re.I,
+)
+_NONCOMMERCIAL_TLD = re.compile(
+    r"(?:^|\.)(?:gov|mil|edu|int)(?:\.|$)|\.(?:ac|go|gob|gouv)\.[a-z]{2,3}$|\.gc\.ca$",
+    re.I,
+)
+# Satcom-commercial markers that override the TLD rule (so a real operator on a .gov/.mil
+# ccTLD — NIGCOMSAT, a national comsat operator — is NOT dropped).
+_SATCOM_COMMERCIAL = re.compile(
+    r"\b(?:sat|satellite|telecom|communications|broadcast|broadband)\b|comsat", re.I
+)
+
+
+def is_noncommercial_entity(name: str, domain: str) -> bool:
+    """True if this is a government agency / military / university / research body — not a
+    market vendor. Conservative: a clear agency-style NAME drops it; a non-commercial TLD
+    drops it ONLY when neither name nor domain carries a satcom-commercial marker."""
+    n = str(name or "")
+    d = str(domain or "").lower().removeprefix("www.")
+    if _AGENCY_NAME.search(n):
+        return True
+    if _NONCOMMERCIAL_TLD.search(d) and not (
+        _SATCOM_COMMERCIAL.search(n) or _SATCOM_COMMERCIAL.search(d)
+    ):
+        return True
+    return False
+
 
 def reject_domain_only(domain: str, *, text: str = "", name: str = "") -> str | None:
     """Domain-only gate — safe when company name is not yet known (Phase 2 domain filter)."""
@@ -154,6 +191,11 @@ def reject_reason(name: str, domain: str, *, text: str = "") -> str | None:
     if not name:
         return "missing_name"
 
+    # Government agency / military / university / research body — not a market vendor.
+    # HARD reject (not in _SOFT_REJECTS) so it applies even to authoritative Wikidata domains.
+    if is_noncommercial_entity(name, domain):
+        return "non_commercial_entity"
+
     if _REPORT_NAME.search(name):
         return "report_not_company"
 
@@ -177,18 +219,57 @@ def reject_reason(name: str, domain: str, *, text: str = "") -> str | None:
     return None
 
 
+# Soft/fuzzy rejects: heuristic classifications that misfire on real companies
+# (e.g. SES mis-tagged non_product_site, government-owned operators on .gov.<cc>).
+# A trusted-provenance company (seed / known major / authoritative source) overrides
+# these — but never the HARD blocks below (research portals, marketplaces, missing
+# domain), so junk can't sneak back in on a provenance flag.
+_SOFT_REJECTS = frozenset(
+    {
+        "gov_or_edu",
+        "non_product_site",
+        "not_plausible_company_name",
+        "article_or_page_title",
+        "generic_name",
+        "site_kind_media",
+        "site_kind_education",
+        "site_kind_aggregator",
+        "site_kind_finance",
+        "site_kind_directory",
+        "site_kind_review",
+    }
+)
+
+
+def _norm_dom(d: str) -> str:
+    return str(d or "").strip().lower().removeprefix("http://").removeprefix("https://").removeprefix("www.").split("/")[0]
+
+
 def filter_companies(
     companies: list[dict[str, str]],
     *,
     keep_registry: bool = True,
+    trusted_domains: set[str] | None = None,
 ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
-    """Return (kept, rejected_with_reason)."""
+    """Return (kept, rejected_with_reason).
+
+    Provenance-aware: a company whose domain is in ``trusted_domains`` — the analyst's
+    CURATED seed list only, NOT LLM-enumerated guesses — is exempt from the SOFT
+    heuristic rejects in ``_SOFT_REJECTS``. Those misfire on real players (SES →
+    non_product_site, NIGCOMSAT → gov_or_edu). Hard blocks (blocked platforms,
+    market-research portals, missing domain) still apply to everyone, trusted or not.
+    """
+    trusted = {_norm_dom(d) for d in (trusted_domains or set()) if d}
     kept: list[dict[str, str]] = []
     rejected: list[dict[str, Any]] = []
     for c in companies:
         name = str(c.get("name") or "")
         domain = str(c.get("domain") or "")
         reason = reject_reason(name, domain)
+        if reason and reason in _SOFT_REJECTS and _norm_dom(domain) in trusted:
+            # curated company misflagged by a fuzzy rule — keep it
+            kept.append({**c, "_gate_override": reason})
+            continue
         if reason:
             rejected.append({**c, "reject_reason": reason})
             continue

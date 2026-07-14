@@ -19,6 +19,14 @@ def apply_env_overrides() -> None:
 
     if v := os.getenv("ANTHROPIC_API_KEY"):
         llm_mod.ANTHROPIC_API_KEY = v
+    if v := os.getenv("DEEPSEEK_API_KEY"):
+        llm_mod.DEEPSEEK_API_KEY = v
+    if v := os.getenv("DEEPSEEK_MODEL"):
+        llm_mod.DEEPSEEK_MODEL = v
+    if v := os.getenv("OPENROUTER_API_KEY"):
+        llm_mod.OPENROUTER_API_KEY = v
+    if v := os.getenv("OPENROUTER_MODEL"):
+        llm_mod.OPENROUTER_MODEL = v
     if v := os.getenv("GEMINI_API_KEY"):
         llm_mod.GEMINI_API_KEY = v
     if v := os.getenv("GROQ_API_KEY"):

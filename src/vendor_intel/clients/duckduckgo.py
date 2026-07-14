@@ -141,6 +141,14 @@ def configured_ddgs_backends() -> list[str]:
 
 def _search_sync(query: str, max_results: int, *, region: str = "wt-wt") -> list[DuckResult]:
     """ddgs.text() with proxy pool rotation (search / scrape / fallbacks share pool)."""
+    try:
+        from vendor_intel.pipeline.cancel import PipelineCancelled, is_cancelled
+
+        if is_cancelled():
+            raise PipelineCancelled("Stopped by user.")
+    except ImportError:
+        pass
+
     if _load_ddgs() is None:
         _search_print("ddgs not installed — run: pip install -U ddgs")
         return []

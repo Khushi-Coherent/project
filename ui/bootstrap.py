@@ -13,11 +13,64 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
+def _apply_streamlit_secrets() -> None:
+    """Copy Streamlit Cloud secrets into os.environ (Settings / auth read env vars).
+
+    Secrets win over .env when both exist (typical on Community Cloud).
+    No-op when secrets.toml is absent (Docker / local .env-only).
+    """
+    try:
+        import streamlit as st
+        from streamlit.runtime.secrets import StreamlitSecretNotFoundError
+    except ImportError:
+        return
+
+    local_secrets = ROOT / ".streamlit" / "secrets.toml"
+    home_secrets = Path.home() / ".streamlit" / "secrets.toml"
+    # Community Cloud injects secrets without a file on disk.
+    on_streamlit_cloud = bool(
+        os.getenv("STREAMLIT_SHARING_MODE")
+        or os.getenv("STREAMLIT_CLOUD")
+        or os.getenv("runtime", "").startswith("streamlit")
+    )
+    if not local_secrets.is_file() and not home_secrets.is_file() and not on_streamlit_cloud:
+        return
+
+    def _set(key: str, val: object) -> None:
+        if isinstance(val, (str, int, float, bool)):
+            os.environ[str(key)] = str(val)
+
+    try:
+        secrets = st.secrets
+        for key in secrets:
+            try:
+                val = secrets[key]
+            except Exception:
+                continue
+            if isinstance(val, dict):
+                for nested_key, nested_val in val.items():
+                    _set(str(nested_key), nested_val)
+            else:
+                _set(str(key), val)
+    except StreamlitSecretNotFoundError:
+        return
+    except Exception:
+        return
+
+
 def init_env() -> None:
     from vendor_intel.placeholders.load_keys import apply_env_overrides
     from vendor_intel.utils.output_filter import install_stderr_filter
 
     install_stderr_filter()
+    # Secrets after a plain dotenv load so Cloud values win; then wire placeholders.
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(ROOT / ".env")
+    except Exception:
+        pass
+    _apply_streamlit_secrets()
     apply_env_overrides()
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)

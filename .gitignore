@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 .env
+.streamlit/secrets.toml
 output/
 output/_searxng*.html
 output/phase2/phase2_hits_*.json
@@ -20,3 +21,15 @@ validation_report.txt
 # generated deliverables / local artifacts
 output/
 validation_report.txt
+
+# private curated seed lists
+queries/seeds/
+
+# LLM response cache (cost-saving; safe to delete to force fresh calls)
+output/.llm_cache/
+
+# Cross-run discovery store (cumulative union of discovered companies per market)
+output/.discovery_store/
+
+# Wikidata structured-discovery cache (fallback when the live endpoint rate-limits)
+output/.wikidata_cache/

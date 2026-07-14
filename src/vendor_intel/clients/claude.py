@@ -27,6 +27,17 @@ class ClaudeClient:
             if req and "claude" not in req.lower():
                 return req
             return self._settings.opencode_model
+        if self._settings.llm_provider == "deepseek":
+            req = (model or "").strip()
+            if req and "claude" not in req.lower():
+                return req
+            return self._settings.deepseek_model
+        if self._settings.llm_provider == "openrouter":
+            # Force the configured DeepSeek model; never pass a Claude/Sonnet id through.
+            req = (model or "").strip()
+            if req and "claude" not in req.lower():
+                return req
+            return self._settings.openrouter_model
         if model:
             return model
         if self._settings.llm_provider == "gemini":

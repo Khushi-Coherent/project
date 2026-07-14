@@ -101,7 +101,7 @@ def all_search_prompts(config: RunConfig, settings: Settings | None = None) -> l
         build_tier1_discovery_prompts(scope, market_pre, str(geo_pre))
     )
     _append_prompts(
-        build_prompts_from_market_map(scope, market_pre, geo=str(geo_pre), max_prompts=20)
+        build_prompts_from_market_map(scope, market_pre, geo=str(geo_pre), max_prompts=26)
     )
     _append_prompts(funnel + discovery)
 
@@ -361,7 +361,10 @@ async def _discover_live(
     batch_size = _discovery_parallel_batch_size()
     idx = 0
 
+    from vendor_intel.pipeline.cancel import check_cancelled
+
     while idx < len(prioritized):
+        check_cancelled("discovery")
         while pending_expansion:
             ep = pending_expansion.pop(0)
             await _run_prompt(

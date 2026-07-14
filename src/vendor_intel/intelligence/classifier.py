@@ -552,16 +552,59 @@ def _llm_strengthen_company(
         return {}
 
 
+def _has_inscope_section(result: dict[str, Any]) -> bool:
+    """The LLM (which read the site) placed this company in a REAL value-chain section —
+    a stronger relevance signal than keyword counting. Used to stop a negative keyword
+    score (often just adjacent-tech mentions like 'fiber'/'5G') from vetoing a real player."""
+    sec = str(result.get("value_chain_section") or "").strip().lower()
+    return bool(sec) and sec not in ("other", "unknown", "n/a", "none", "uncategorized")
+
+
+def _llm_confident_inmarket(result: dict[str, Any], kw_prof: Any) -> bool:
+    """Strong LLM in-market signal that should override a negative/junky KEYWORD score.
+
+    True when the LLM (which read the page) placed the company in a REAL in-scope section AS a
+    maker/provider AND its clean summary text explicitly names an in-market product. For big
+    diversified vendors (e.g. a giant IVD maker whose target line is a small part of a nav/cookie-
+    heavy site) the negative keyword score is a crawl-quality artifact, not true off-market — this
+    rescues them without opening the door to genuine noise (the bar is section + role + product)."""
+    if not _has_inscope_section(result):
+        return False
+    role = str(result.get("role") or "").strip().lower()
+    if not any(
+        t in role
+        for t in ("manufactur", "maker", "developer", "producer", "provider", "supplier")
+    ):
+        return False
+    from vendor_intel.pipeline.market_relevance import include_keyword_hits
+
+    summary = " ".join(
+        str(result.get(k) or "")
+        for k in ("company_summary", "summary", "role_description", "key_products")
+    )
+    return include_keyword_hits(summary, kw_prof) >= 1
+
+
 def _is_clearly_off_market(
     *,
     score: int,
     junk: int,
     is_relevant: bool,
+    has_section: bool = False,
+    llm_strong: bool = False,
 ) -> bool:
-    """Only hard-reject obvious junk / zero market fit — do not cut weak-but-related rows."""
+    """Only hard-reject obvious junk / zero market fit — do not cut weak-but-related rows.
+
+    A strong LLM in-market signal (real in-scope section + maker/provider role + an explicit
+    in-market product in the clean summary) overrides a negative/junky KEYWORD score, which for
+    diversified vendors is usually a crawl-quality artifact (nav/cookie chrome), not off-market."""
+    if llm_strong:
+        return False
     if junk >= 4 and score < 1:
         return True
-    if score < 0 and not is_relevant:
+    # A negative keyword score vetoes only when the LLM did NOT slot it into a real section.
+    # (Operators/service providers often score negative on adjacent-tech words yet are real.)
+    if score < 0 and not is_relevant and not has_section:
         return True
     return False
 
@@ -581,6 +624,9 @@ def _potentially_market_related(
     if result.get("is_relevant"):
         return True
     if signals.get("industry_match"):
+        return True
+    # LLM placed it in a real in-scope section → trust that over a negative keyword score.
+    if _has_inscope_section(result):
         return True
     return False
 
@@ -783,12 +829,24 @@ async def _strengthen_weak_row(
     if is_seed:
         return result, smart_data, signals
 
+    llm_strong = _llm_confident_inmarket(result, kw_prof)
     if _is_clearly_off_market(
-        score=score, junk=junk, is_relevant=bool(result.get("is_relevant"))
+        score=score, junk=junk, is_relevant=bool(result.get("is_relevant")),
+        has_section=_has_inscope_section(result), llm_strong=llm_strong,
     ):
         result["is_relevant"] = False
         result["confidence"] = min(conf, 0.35)
         return result, smart_data, signals
+
+    # Strong LLM in-market signal: trust it over a junky/negative keyword score so diversified
+    # vendors (real in-scope maker with an explicit in-market product in the summary) aren't cut.
+    # Mark relevant, lift confidence above the export floor, and flag it so the export gate's
+    # keyword-based vetoes (weak_product_fit / weak_other_role) also defer to it.
+    if llm_strong:
+        result["llm_inmarket_trusted"] = True
+        if not result.get("is_relevant"):
+            result["is_relevant"] = True
+            result["confidence"] = max(conf, 0.60)
 
     related = _potentially_market_related(
         score=score,

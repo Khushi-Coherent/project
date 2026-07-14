@@ -102,6 +102,8 @@ def run_full_pipeline(
     profile: str,
     *,
     cap: str | None = None,
+    brief: str = "",
+    scope: dict[str, Any] | None = None,
     log_callback: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     from run_query import run_one_query, _parse_input
@@ -115,13 +117,35 @@ def run_full_pipeline(
 
         settings = apply_cap(settings, cap)
 
-    # Let users type "Market | Country | Section A; Section B" in the query box.
-    market, q_country, sections = _parse_input(query)
-    use_country = (
-        country.strip()
-        if country and country.strip() and country.strip().lower() != "global"
-        else q_country
-    )
+    exclude: list[str] = []
+    definition = ""
+    if scope:
+        # Pre-interpreted (and possibly user-edited) scope from the confirmation step.
+        market = str(scope.get("market") or "")
+        use_country = str(scope.get("geography") or country or "global")
+        sections = list(scope.get("sections") or [])
+        exclude = list(scope.get("exclude") or [])
+        definition = str(scope.get("definition") or "")
+    elif brief and brief.strip():
+        # Detailed-brief mode: let the AI interpret what to include / exclude.
+        from vendor_intel.funnel.brief_interpreter import interpret_brief
+
+        spec = interpret_brief(brief, settings)
+        market = spec["market"]
+        use_country = (
+            country.strip() if country and country.strip().lower() != "global" else spec["geography"]
+        )
+        sections = spec["sections"]
+        exclude = spec["exclude"]
+        definition = spec["definition"]
+    else:
+        # Let users type "Market | Country | Section A; Section B" in the query box.
+        market, q_country, sections = _parse_input(query)
+        use_country = (
+            country.strip()
+            if country and country.strip() and country.strip().lower() != "global"
+            else q_country
+        )
     classify_cap, enrich_cap = pipeline_caps(settings, country=use_country)
 
     def _noop(_: str) -> None:
@@ -136,6 +160,8 @@ def run_full_pipeline(
             enrich_limit=enrich_cap,
             classify_limit=classify_cap,
             sections=sections,
+            exclude_segments=exclude,
+            market_definition=definition,
         )
     return result
 
@@ -212,6 +238,49 @@ class JobRunner:
     def __init__(self, state_key: str = "active_job"):
         self.state_key = state_key
 
+    def request_stop(self, session_state) -> None:
+        """Ask the active job to stop (cooperative cancel + tear down search pool)."""
+        from vendor_intel.pipeline.cancel import request_cancel
+
+        job = session_state.get(self.state_key) or {}
+        if not job.get("running"):
+            return
+        job["cancel_requested"] = True
+        job["cancel_requested_at"] = time.time()
+        request_cancel()
+        # Unblock searches waiting in the DDG pool
+        try:
+            from vendor_intel.clients.ddg_worker_pool import shutdown_ddg_pool
+
+            shutdown_ddg_pool(wait=False)
+        except Exception:
+            pass
+
+    def force_finish_cancelled(self, session_state) -> None:
+        """UI failsafe when the worker does not exit quickly after Stop."""
+        from vendor_intel.pipeline.cancel import request_cancel
+
+        job = session_state.get(self.state_key) or {}
+        if not job.get("running"):
+            return
+        request_cancel()
+        job["cancel_requested"] = True
+        job["cancelled"] = True
+        job["running"] = False
+        job["error"] = None
+        try:
+            from vendor_intel.clients.ddg_worker_pool import shutdown_ddg_pool
+
+            shutdown_ddg_pool(wait=False)
+        except Exception:
+            pass
+        # Free the pipeline lock if the abandoned worker still holds it
+        if _pipeline_lock.locked():
+            try:
+                _pipeline_lock.release()
+            except RuntimeError:
+                pass
+
     def start(
         self,
         session_state,
@@ -222,9 +291,15 @@ class JobRunner:
         profile: str = "quality",
         cap: str | None = None,
         with_search: bool = False,
+        brief: str = "",
+        scope: dict[str, Any] | None = None,
     ) -> bool:
         if session_state.get(self.state_key, {}).get("running") or pipeline_is_busy():
             return False
+
+        from vendor_intel.pipeline.cancel import PipelineCancelled, clear_cancel, is_cancelled
+
+        clear_cancel()
 
         # Mutable dict shared with worker — never read st.session_state from the thread.
         job: dict[str, Any] = {
@@ -237,6 +312,8 @@ class JobRunner:
             "log": "",
             "result": None,
             "error": None,
+            "cancelled": False,
+            "cancel_requested": False,
             "started_at": time.time(),
         }
         session_state[self.state_key] = job
@@ -251,18 +328,23 @@ class JobRunner:
                 job["log"] = (job.get("log") or "") + chunk
                 if len(job["log"]) > 120_000:
                     job["log"] = job["log"][-100_000:]
+                if is_cancelled() or job.get("cancel_requested"):
+                    raise PipelineCancelled("Stopped by user.")
 
+            market_label = query or (str((scope or {}).get("market") or "").strip())
             try:
                 if job_type == "pipeline":
                     result = run_full_pipeline(
-                        query, country, profile, cap=cap, log_callback=on_log
+                        query, country, profile, cap=cap, brief=brief, scope=scope, log_callback=on_log
                     )
+                    if is_cancelled() or job.get("cancel_requested"):
+                        raise PipelineCancelled("Stopped by user.")
                     job["result"] = result
                     llm = result.get("llm_usage") or {}
                     elapsed = time.time() - job["started_at"]
                     append_session_log(
                         {
-                            "query": query,
+                            "query": market_label,
                             "country": country,
                             "status": "ok",
                             "companies_exported": len(result.get("relevant_companies") or []),
@@ -271,6 +353,8 @@ class JobRunner:
                             "llm_calls": llm.get("llm_calls_total"),
                             "estimated_cost_usd": llm.get("estimated_cost_usd"),
                             "csv_file": result.get("_csv_path", ""),
+                            "xlsx_file": result.get("_xlsx_path", ""),
+                            "docx_file": result.get("_docx_path", ""),
                             "ran_at": datetime.now(timezone.utc).isoformat(),
                         }
                     )
@@ -282,24 +366,53 @@ class JobRunner:
                         log_callback=on_log,
                     )
                     job["result"] = {"manifest": manifest, "report_md": report_md}
+            except PipelineCancelled:
+                job["cancelled"] = True
+                job["error"] = None
+                append_session_log(
+                    {
+                        "query": market_label,
+                        "country": country,
+                        "status": "cancelled",
+                        "elapsed_seconds": round(time.time() - job["started_at"], 1),
+                        "ran_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
             except Exception as exc:
-                job["error"] = str(exc)
-                if job_type == "pipeline":
+                if is_cancelled() or job.get("cancel_requested"):
+                    job["cancelled"] = True
+                    job["error"] = None
                     append_session_log(
                         {
-                            "query": query,
+                            "query": market_label,
                             "country": country,
-                            "status": "error",
-                            "error": str(exc),
+                            "status": "cancelled",
                             "elapsed_seconds": round(time.time() - job["started_at"], 1),
                             "ran_at": datetime.now(timezone.utc).isoformat(),
                         }
                     )
+                else:
+                    job["error"] = str(exc)
+                    if job_type == "pipeline":
+                        append_session_log(
+                            {
+                                "query": market_label,
+                                "country": country,
+                                "status": "error",
+                                "error": str(exc),
+                                "elapsed_seconds": round(time.time() - job["started_at"], 1),
+                                "ran_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                        )
             finally:
                 job["running"] = False
+                clear_cancel()
                 shutdown_search_pool()
                 if _pipeline_lock.locked():
-                    _pipeline_lock.release()
+                    try:
+                        _pipeline_lock.release()
+                    except RuntimeError:
+                        pass
 
         thread = threading.Thread(target=worker, daemon=True)
         thread.start()

@@ -24,10 +24,33 @@ _LISTICLE_QUERY_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
+# Generic acronyms/tokens that, on their own, return junk (orbit types, geometry terms, etc.).
+# "GEO official website" matched geocaching/geotimber; "LEO ..." matched 'Leo' apartments, etc.
+_GENERIC_QUERY_WORDS = frozenset(
+    {
+        "official", "website", "web", "site", "sites", "homepage", "manufacturer", "manufacturers",
+        "manufacturing", "corporate", "company", "companies", "headquarters", "hq", "supplier",
+        "suppliers", "vendor", "vendors", "producer", "producers", "plant", "facility", "oem",
+        "distributor", "distributors", "firm", "firms", "of", "the", "and", "inc", "ltd", "llc",
+    }
+)
+_JUNK_SOLO_TERMS = frozenset(
+    {"geo", "leo", "meo", "gso", "heo", "ngso", "hts", "mss", "fss", "bss", "gto", "dth"}
+)
+
+
+def _is_generic_acronym_query(t: str) -> bool:
+    """True when the query's only distinctive token is a generic acronym (GEO/LEO/MEO/HTS/...)."""
+    toks = [w for w in re.split(r"[^a-z0-9]+", t.lower()) if w and w not in _GENERIC_QUERY_WORDS]
+    return bool(toks) and all(w in _JUNK_SOLO_TERMS for w in toks)
+
+
 def is_listicle_discovery_query(text: str) -> bool:
     """Queries that mostly return directories and listicles, not company sites."""
     t = (text or "").strip()
     if len(t) < 6:
+        return True
+    if _is_generic_acronym_query(t):
         return True
     return bool(_LISTICLE_QUERY_RE.search(t))
 

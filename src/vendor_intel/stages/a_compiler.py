@@ -267,7 +267,7 @@ def compile_query(query: str, claude: ClaudeClient, settings: Settings) -> RunCo
     if is_global_geography(str(geo)):
         max_disc = max(max_disc, int(lim.get("volume_prompts", max_disc) // 2))
 
-    map_prompts = build_prompts_from_market_map(scope, query, geo=str(geo), max_prompts=20)
+    map_prompts = build_prompts_from_market_map(scope, query, geo=str(geo), max_prompts=26)
     discovery_prompts = build_discovery_prompts(
         scope,
         query,

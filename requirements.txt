@@ -49,3 +49,10 @@ rapidfuzz>=3.10.0
 openai>=1.0.0                  # LLM extraction inside crawler/smart_crawl.py
 scrapling>=0.4.0                 # AsyncFetcher / StealthyFetcher for smart_crawl
 python-docx
+openpyxl>=3.1.0                # Excel (.xlsx) landscape export
+
+# --- Auth (email OTP + JWT + Postgres sessions) ---
+SQLAlchemy>=2.0.36
+psycopg[binary]>=3.2.0
+email-validator>=2.2.0
+PyJWT>=2.9.0

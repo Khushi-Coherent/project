@@ -11,6 +11,12 @@ import httpx
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "anthropic").strip().lower()
 
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "YOUR_ANTHROPIC_API_KEY_HERE")
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
+DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+DEEPSEEK_CHAT_URL = "https://api.deepseek.com/chat/completions"
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "deepseek/deepseek-chat-v3-0324")
+OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "YOUR_GEMINI_API_KEY_HERE")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "YOUR_GROQ_API_KEY_HERE")
 OPENCODE_API_KEY = os.getenv("OPENCODE_API_KEY", "")
@@ -81,6 +87,10 @@ def _opencode_fallback_model(requested: str | None) -> str:
 
 
 def is_configured() -> bool:
+    if LLM_PROVIDER == "deepseek":
+        return _key_ok(DEEPSEEK_API_KEY)
+    if LLM_PROVIDER == "openrouter":
+        return _key_ok(OPENROUTER_API_KEY)
     if LLM_PROVIDER == "gemini":
         return _key_ok(GEMINI_API_KEY)
     if LLM_PROVIDER == "groq":
@@ -319,6 +329,72 @@ def _opencode_complete(system: str, user: str, model: str, max_tokens: int) -> s
     )
 
 
+def _deepseek_complete(system: str, user: str, model: str, max_tokens: int) -> str:
+    """DeepSeek official API (platform.deepseek.com) — OpenAI-compatible chat completions."""
+    body = {
+        "model": model or DEEPSEEK_MODEL,
+        "max_tokens": max(256, min(int(max_tokens), 8192)),
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "temperature": 0.2,
+    }
+    # deepseek-chat supports JSON mode; deepseek-reasoner does not. Only request JSON mode when the
+    # prompt actually asks for JSON — DeepSeek rejects json_object if the word "json" is absent, and
+    # plain-text complete() calls (e.g. drafting a brief) must NOT be forced into JSON.
+    if "reasoner" not in (model or DEEPSEEK_MODEL).lower() and "json" in f"{system}\n{user}".lower():
+        body["response_format"] = {"type": "json_object"}
+    data = _post_json(
+        DEEPSEEK_CHAT_URL,
+        {"Authorization": f"Bearer {DEEPSEEK_API_KEY}", "content-type": "application/json"},
+        body,
+    )
+    choices = data.get("choices") or []
+    return str(choices[0].get("message", {}).get("content", "")) if choices else ""
+
+
+def _openrouter_complete(system: str, user: str, model: str, max_tokens: int) -> str:
+    """OpenRouter — OpenAI-compatible chat completions. The model is FORCED to the configured
+    DeepSeek model; a Claude/Sonnet id is never sent through (per requirement)."""
+    mdl = (model or OPENROUTER_MODEL).strip()
+    if not mdl or "claude" in mdl.lower():
+        mdl = OPENROUTER_MODEL  # never Sonnet — always DeepSeek
+    body = {
+        "model": mdl,
+        "max_tokens": max(256, min(int(max_tokens), 8192)),
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "temperature": 0.2,
+        # Route to the fastest available backend (avoids slow/free hosts like DeepInfra).
+        "provider": {"sort": "throughput"},
+    }
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "content-type": "application/json",
+        "X-Title": "VendorIntel",
+    }
+    low = mdl.lower()
+    extras = [{}] if ("r1" in low or "reasoner" in low) else [
+        {"response_format": {"type": "json_object"}}, {}
+    ]
+    for extra in extras:
+        try:
+            data = _post_json(OPENROUTER_CHAT_URL, headers, {**body, **extra})
+        except httpx.HTTPStatusError as e:
+            if extra and e.response.status_code in (400, 422):
+                continue  # provider rejected json mode — retry plain
+            raise
+        choices = data.get("choices") or []
+        if choices:
+            msg = choices[0].get("message", {}) or {}
+            return str(msg.get("content") or msg.get("reasoning_content") or "")
+        return ""
+    return ""
+
+
 def _groq_complete(system: str, user: str, model: str, max_tokens: int) -> str:
     data = _post_json(
         "https://api.groq.com/openai/v1/chat/completions",
@@ -338,7 +414,65 @@ def _groq_complete(system: str, user: str, model: str, max_tokens: int) -> str:
     return str(choices[0].get("message", {}).get("content", "")) if choices else ""
 
 
+_LLM_CACHE_ENABLED = os.getenv("LLM_CACHE", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _llm_cache_path(provider: str, model: str, system: str, user: str, max_tokens: int):
+    import hashlib
+    from pathlib import Path
+
+    from vendor_intel.config import _project_root
+
+    h = hashlib.sha256()
+    h.update(f"{provider}\x00{model}\x00{max_tokens}\x00{system}\x00{user}".encode("utf-8", "ignore"))
+    d = _project_root() / "output" / ".llm_cache"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        return None
+    return d / f"{h.hexdigest()}.txt"
+
+
 def llm_complete(
+    system: str,
+    user: str,
+    *,
+    model: str | None = None,
+    max_tokens: int = 8192,
+) -> str:
+    """Caching wrapper: identical (provider, model, system, user, max_tokens) returns the saved
+    response instead of re-calling the API. Output-neutral — only successful responses are cached
+    (errors/stubs never are), so a repeat is byte-identical to what the API would have returned.
+    Disable with LLM_CACHE=0."""
+    if not is_configured():
+        return _stub_complete(system, user)
+    cache_file = None
+    if _LLM_CACHE_ENABLED:
+        cache_file = _llm_cache_path(LLM_PROVIDER, str(model or ""), system, user, max_tokens)
+        if cache_file is not None:
+            try:
+                if cache_file.exists():
+                    return cache_file.read_text(encoding="utf-8")
+            except Exception:
+                pass
+    result = _llm_complete_raw(system, user, model=model, max_tokens=max_tokens)
+    if (
+        cache_file is not None
+        and isinstance(result, str)
+        and result.strip()
+        and '"status": "llm_failed"' not in result
+        and '"status": "placeholder"' not in result
+    ):
+        try:
+            tmp = cache_file.with_suffix(".tmp")
+            tmp.write_text(result, encoding="utf-8")
+            tmp.replace(cache_file)
+        except Exception:
+            pass
+    return result
+
+
+def _llm_complete_raw(
     system: str,
     user: str,
     *,
@@ -348,6 +482,10 @@ def llm_complete(
     if not is_configured():
         return _stub_complete(system, user)
     try:
+        if LLM_PROVIDER == "deepseek":
+            return _deepseek_complete(system, user, model or DEEPSEEK_MODEL, max_tokens)
+        if LLM_PROVIDER == "openrouter":
+            return _openrouter_complete(system, user, model or OPENROUTER_MODEL, max_tokens)
         if LLM_PROVIDER == "gemini":
             return _gemini_complete(system, user, model or DEFAULT_GEMINI_MODEL)
         if LLM_PROVIDER == "groq":

@@ -55,6 +55,8 @@ def _validate_env() -> list[str]:
         "opencode": "OPENCODE_API_KEY",
         "gemini": "GEMINI_API_KEY",
         "groq": "GROQ_API_KEY",
+        "deepseek": "DEEPSEEK_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY",
     }
     key_var = key_map.get(provider)
     if key_var and not os.getenv(key_var, "").strip():
@@ -104,23 +106,34 @@ def _load_seeds_file(path: str | None) -> list[tuple[str, str | None]]:
     return rows
 
 
+# Generic market words shared across unrelated markets — they must NOT drive a seed-file match
+# (so 'Avocado Oil Market' never matches 'waste_oil_market_global' on shared 'oil/market/global').
+_GENERIC_MARKET_TOKENS = {
+    "market", "markets", "global", "the", "and", "for", "oil", "gas", "services", "service",
+    "company", "companies", "group", "systems", "system", "solutions", "solution", "industry",
+    "sector", "world", "international", "based", "products", "product", "equipment", "technology",
+    "technologies",
+}
+
+
 def _auto_seed_names(query: str, country: str) -> list[tuple[str, str | None]]:
-    """Find the curated seed file for this market by KEYWORD overlap (robust to phrasing
-    like 'Brazil Rupture Disc Market' vs 'Rupture Disc Market | Brazil')."""
+    """Find the curated seed file for this market by its DISTINCTIVE market words (robust to
+    phrasing like 'Brazil Rupture Disc Market' vs 'Rupture Disc Market | Brazil', but strict so
+    'Avocado Oil' never matches 'Waste Oil' on the shared generic word 'oil')."""
     seeds_dir = ROOT / "queries" / "seeds"
     if not seeds_dir.exists():
         return []
     run_tokens = {t for t in _slug(query, country).split("_") if len(t) > 2}
-    if not run_tokens:
+    run_distinct = run_tokens - _GENERIC_MARKET_TOKENS
+    if not run_distinct:
         return []
-    best_file, best_overlap = None, 0
+    best_file, best_n = None, 0
     for f in seeds_dir.glob("*.txt"):
         ftoks = {t for t in f.stem.split("_") if len(t) > 2}
-        if not ftoks:
-            continue
-        overlap = len(ftoks & run_tokens)
-        if overlap >= max(2, len(ftoks) - 1) and overlap > best_overlap:
-            best_file, best_overlap = f, overlap
+        f_distinct = ftoks - _GENERIC_MARKET_TOKENS
+        # require ALL of the file's distinctive market words to be present in the query
+        if f_distinct and f_distinct <= run_distinct and len(f_distinct) > best_n:
+            best_file, best_n = f, len(f_distinct)
     return _load_seeds_file(str(best_file)) if best_file else []
 
 
@@ -192,11 +205,15 @@ def run_one_query(
     sections: list[str] | None = None,
     seeds: list[str] | None = None,
     out_name: str | None = None,
+    exclude_segments: list[str] | None = None,
+    market_definition: str = "",
+    seed_hint: str = "",
 ) -> dict:
     from vendor_intel.pipeline.orchestrator import (
         run_pipeline_sync,
         save_pipeline_csv,
         save_pipeline_docx,
+        save_pipeline_xlsx,
     )
 
     query = query.strip()
@@ -206,7 +223,11 @@ def run_one_query(
     # Each seed may carry an intended section ("Name | Section") which is honored at export.
     merged_seeds: list[str] = list(seeds or [])
     seed_sections: dict[str, str] = {}
-    auto = _auto_seed_names(query, country)
+    # Match the curated seed file by an explicit hint (e.g. the brief filename) when given —
+    # the AI may rename the market in brief mode, which would otherwise break name matching.
+    auto = _auto_seed_names(seed_hint, country) if seed_hint else []
+    if not auto:
+        auto = _auto_seed_names(query, country)
     for name, sec in auto:
         if name not in merged_seeds:
             merged_seeds.append(name)
@@ -228,6 +249,8 @@ def run_one_query(
         "sections": list(sections or []),
         "seed_companies": merged_seeds,
         "seed_sections": seed_sections,
+        "exclude_segments": list(exclude_segments or []),
+        "market_definition": str(market_definition or ""),
     }
     result = run_pipeline_sync(
         query_context,
@@ -244,7 +267,13 @@ def run_one_query(
     csv_path = OUTPUT_DIR / f"{slug}.csv"
     json_path = OUTPUT_DIR / f"{slug}.json"
     docx_path = OUTPUT_DIR / f"{slug}.docx"
+    xlsx_path = OUTPUT_DIR / f"{slug}.xlsx"
     save_pipeline_csv(result, str(csv_path))
+    try:
+        save_pipeline_xlsx(result, str(xlsx_path))
+        result["_xlsx_path"] = str(xlsx_path)
+    except Exception as exc:
+        print(f"  [pipeline] Excel export failed: {exc}", flush=True)
     try:
         save_pipeline_docx(result, str(docx_path))
         result["_docx_path"] = str(docx_path)
@@ -254,22 +283,56 @@ def run_one_query(
         json_path.write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
     except Exception:
         pass
+    audit_md = str(result.get("recall_audit_md") or "")
+    if audit_md.strip():
+        audit_path = OUTPUT_DIR / f"{slug}_recall_audit.md"
+        try:
+            audit_path.write_text(audit_md, encoding="utf-8")
+            result["_recall_audit_path"] = str(audit_path)
+            print(f"  [audit] independent-recall report -> {audit_path}", flush=True)
+        except Exception as exc:
+            print(f"  [audit] could not write recall report: {exc}", flush=True)
     result["_csv_path"] = str(csv_path)
     result["_json_path"] = str(json_path)
     return result
 
 
 def _print_result(query: str, country: str, result: dict, elapsed: float) -> None:
-    companies = len(result.get("relevant_companies") or [])
+    rows = result.get("relevant_companies") or []
+    seeded = sum(1 for r in rows if r.get("is_seed"))
+    # Count exactly what a user sees in the Excel: the numbered company rows actually written to
+    # the CSV (after section grouping + dedupe). Reading the file is the only count that matches.
+    companies = 0
+    try:
+        import csv as _csv
+        with open(result.get("_csv_path", ""), encoding="utf-8") as _f:
+            for _r in _csv.reader(_f):
+                if _r and _r[0].strip().isdigit():
+                    companies += 1
+    except Exception:
+        companies = sum(1 for r in rows if r.get("is_relevant"))
+    # Seed-audit mode: the benchmark list was NOT pinned — report recall against the WHOLE list.
+    audit_found = result.get("seed_audit_found")
+    audit_total = result.get("seed_audit_total")
+    # Normal (pinned) mode: of the pinned seeds, how many the system ALSO surfaced on its own.
+    seeds_total = result.get("seeds_pinned_total", seeded)
+    seeds_indep = result.get("seeds_found_independently_count")
     llm = result.get("llm_usage") or {}
     bar = "-" * 60
     print(f"\n{bar}")
     print(f"  Done: {query} ({country})")
-    print(f"  Companies exported : {companies}")
+    print(f"  Companies in Excel : {companies}  (total rows exported to the CSV / Word)")
+    if audit_found is not None and audit_total:
+        print(f"  Found by system    : {audit_found} of {audit_total}  "
+              f"(of your list, discovered independently)")
+    elif seeds_indep is not None and seeds_total:
+        print(f"  Found by system    : {seeds_indep} of {seeds_total}  "
+              f"(system surfaced these on its own)")
     print(f"  Time               : {elapsed / 60:.1f} min ({elapsed:.0f}s)")
     print(f"  LLM calls          : {llm.get('llm_calls_total', '?')}")
     print(f"  Est. cost          : ${llm.get('estimated_cost_usd', '?')}")
     print(f"  CSV                : {result.get('_csv_path', '')}")
+    print(f"  Excel              : {result.get('_xlsx_path', '')}")
     print(f"  Word doc           : {result.get('_docx_path', '')}")
     print(f"  JSON               : {result.get('_json_path', '')}")
     print(f"{bar}\n")
@@ -528,7 +591,20 @@ def main() -> None:
         action="store_true",
         help="Randomize company order within each section (no quality/seed clustering).",
     )
+    parser.add_argument(
+        "--seed-audit",
+        action="store_true",
+        help="Diagnostic: do NOT pin seeds into the final; report which seed companies pure "
+        "discovery found / kept / rejected (with reasons). For understanding recall.",
+    )
+    parser.add_argument(
+        "--brief", help="Free-form market brief — the system interprets it (market, segments to "
+        "include, segments to exclude) with an LLM, then runs that scope.",
+    )
+    parser.add_argument("--brief-file", help="Path to a file containing the market brief (see --brief).")
     args = parser.parse_args()
+    if getattr(args, "seed_audit", False):
+        os.environ["SEED_AUDIT"] = "1"
     cli_sections = _parse_sections(args.sections)
     cli_seeds = _parse_sections(args.seeds) + [n for n, _ in _load_seeds_file(args.seeds_file)]
     # de-dupe preserving order
@@ -564,8 +640,38 @@ def main() -> None:
     classify_cap = int(lim["discover"])
     print(f"  Profile: {profile} | discover cap: {classify_cap} | enrich cap: {enrich_cap}")
 
+    brief_text = ""
+    if args.brief:
+        brief_text = args.brief
+    elif args.brief_file and Path(args.brief_file).exists():
+        brief_text = Path(args.brief_file).read_text(encoding="utf-8")
+
     try:
-        if args.file:
+        if brief_text.strip():
+            from vendor_intel.funnel.brief_interpreter import interpret_brief
+
+            print("  [brief] interpreting your market brief with the AI...", flush=True)
+            spec = interpret_brief(brief_text, settings)
+            market = spec["market"]
+            country = spec["geography"] if (not args.country or args.country == "global") else args.country
+            sections = spec["sections"] or cli_sections
+            print(f"  [brief] understood mode='{spec['mode']}' | market='{market}' | geo='{country}'", flush=True)
+            if sections:
+                print(f"  [brief] segments to INCLUDE: {'; '.join(sections)}", flush=True)
+            if spec["exclude"]:
+                print(f"  [brief] segments to EXCLUDE: {'; '.join(spec['exclude'])}", flush=True)
+            # Match curated seeds by the brief filename (stable) since the AI renames the market.
+            seed_hint = Path(args.brief_file).stem if args.brief_file else ""
+            t0 = time.perf_counter()
+            result = run_one_query(
+                market, country, settings,
+                enrich_limit=enrich_cap, classify_limit=classify_cap,
+                sections=sections, seeds=cli_seeds, out_name=args.out,
+                exclude_segments=spec["exclude"], market_definition=spec["definition"],
+                seed_hint=seed_hint,
+            )
+            _print_result(market, country, result, round(time.perf_counter() - t0, 1))
+        elif args.file:
             batch_mode(args.file, settings, enrich_cap, classify_cap, sections=cli_sections, seeds=cli_seeds)
         elif args.query:
             query, country, q_sections = _parse_input(args.query)
